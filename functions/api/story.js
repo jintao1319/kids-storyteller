@@ -2,7 +2,6 @@
 const DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions';
 const DOUBAO_TTS_URL = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
 const DOUBAO_VOICE = 'multi_female_shaoergushi_v3_uranus_bigtts';
-const DOUBAO_CLUSTER = 'volcano_tts';
 
 const LIMITS = {
   deviceDaily: 20,
@@ -56,7 +55,6 @@ async function checkLimits(kv, deviceId, expireDate) {
 }
 
 async function recordUsage(kv, keys, chars) {
-  // EdgeOne KV 基础接口没有 incr，用 get + put 读写
   const current = await Promise.all([
     kvGet(kv, keys.devDayKey),
     kvGet(kv, keys.devMonthKey),
@@ -149,7 +147,7 @@ function arrayBufferToBase64(buffer) {
   return btoa(binary);
 }
 
-async function synthesizeSpeech(text, appId, accessToken) {
+async function synthesizeSpeech(text, apiKey) {
   const body = {
     user: { uid: 'storyteller' },
     req_params: {
@@ -164,10 +162,7 @@ async function synthesizeSpeech(text, appId, accessToken) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer;${accessToken}`,
-      'X-Api-App-Id': appId,
-      'X-Api-Access-Key': accessToken,
-      'X-Api-Cluster': DOUBAO_CLUSTER,
+      'X-Api-Key': apiKey,
     },
     body: JSON.stringify(body),
   });
@@ -210,11 +205,7 @@ export async function onRequestPost(context) {
 
     await recordUsage(kv, limit.keys, chars);
 
-    const audioBase64 = await synthesizeSpeech(
-      story,
-      env.DOUBAO_APP_ID,
-      env.DOUBAO_API_KEY
-    );
+    const audioBase64 = await synthesizeSpeech(story, env.DOUBAO_API_KEY);
 
     return new Response(
       JSON.stringify({
