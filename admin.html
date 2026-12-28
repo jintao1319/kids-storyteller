@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>故事屋管理后台</title>
+<style>
+  body { margin:0; padding:20px; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; background:#f5f7fa; color:#2c3e50; }
+  .wrap { max-width:600px; margin:0 auto; }
+  .card { background:#fff; border-radius:16px; padding:18px; margin-bottom:14px; box-shadow:0 2px 10px rgba(0,0,0,0.05); }
+  h1 { font-size:20px; margin:0 0 16px; }
+  h2 { font-size:16px; margin:0 0 12px; color:#555; }
+  .stat { display:flex; justify-content:space-between; padding:8px 0; border-bottom:1px solid #f0f0f0; font-size:15px; }
+  .stat:last-child { border-bottom:none; }
+  .stat b { color:#e6732a; }
+  input { width:100%; padding:12px; border-radius:10px; border:1px solid #dce3ea; font-size:15px; box-sizing:border-box; }
+  button { padding:12px 18px; border:none; border-radius:10px; background:#ff8c42; color:#fff; font-size:15px; font-weight:600; margin-top:10px; cursor:pointer; }
+  button.secondary { background:#eef2f6; color:#2c3e50; }
+  .warn { color:#d9534f; font-weight:700; }
+  .ok { color:#28a745; font-weight:700; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>📊 故事屋管理后台</h1>
+
+  <div class="card" id="loginBox">
+    <h2>请输入管理密码</h2>
+    <input type="password" id="pw" placeholder="ADMIN_PASSWORD">
+    <button onclick="loadData()">进入</button>
+    <div id="loginErr" style="color:#d9534f;margin-top:8px;font-size:14px;"></div>
+  </div>
+
+  <div id="dash" class="hidden">
+    <div class="card">
+      <h2>今日与本月用量</h2>
+      <div class="stat"><span>今日生成故事数</span><b id="gDay">-</b> / 100</div>
+      <div class="stat"><span>本月生成故事数</span><b id="gMonth">-</b> / 500</div>
+      <div class="stat"><span>今日 TTS 字符数</span><b id="tDay">-</b></div>
+      <div class="stat"><span>本月 TTS 字符数</span><b id="tMonth">-</b></div>
+      <div class="stat"><span>估算本月费用（元）</span><b id="estCost">-</b></div>
+    </div>
+
+    <div class="card">
+      <h2>服务有效期</h2>
+      <div class="stat"><span>到期日期</span><b id="expDate">-</b></div>
+      <div class="stat"><span>剩余天数</span><b id="expDays">-</b></div>
+    </div>
+
+    <div class="card">
+      <h2>设备禁用管理</h2>
+      <input type="text" id="devId" placeholder="输入设备ID">
+      <div style="display:flex;gap:8px;">
+        <button onclick="toggleDevice('disable')">禁用此设备</button>
+        <button class="secondary" onclick="toggleDevice('enable')">恢复此设备</button>
+      </div>
+      <div id="disabledList" style="margin-top:12px;font-size:14px;color:#666;"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+let password = '';
+
+function show(el) { el.classList.remove('hidden'); }
+function hide(el) { el.classList.add('hidden'); }
+
+async function apiGet() {
+  const res = await fetch('/api/admin', { headers: { 'x-admin-password': password } });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || '请求失败');
+  return data;
+}
+
+async function loadData() {
+  password = document.getElementById('pw').value.trim();
+  if (!password) return;
+  try {
+    const d = await apiGet();
+    hide(document.getElementById('loginBox'));
+    show(document.getElementById('dash'));
+
+    document.getElementById('gDay').textContent = d.globalDay || 0;
+    document.getElementById('gMonth').textContent = d.globalMonth || 0;
+    document.getElementById('tDay').textContent = d.ttsDay || 0;
+    document.getElementById('tMonth').textContent = d.ttsMonth || 0;
+
+    const cost = ((d.ttsMonth || 0) / 10000 * 1.5 + (d.globalMonth || 0) * 0.007).toFixed(2);
+    document.getElementById('estCost').textContent = cost;
+
+    document.getElementById('expDate').textContent = d.expireDate || '未设置';
+    document.getElementById('expDays').textContent = d.remainingDays !== null ? d.remainingDays + ' 天' : '-';
+    if (d.remainingDays !== null && d.remainingDays <= 7) {
+      document.getElementById('expDays').classList.add('warn');
+    } else {
+      document.getElementById('expDays').classList.add('ok');
+    }
+
+    const list = d.disabled || [];
+    document.getElementById('disabledList').innerHTML = list.length
+      ? '已禁用设备：<br>' + list.map(id => `• ${id}`).join('<br>')
+      : '当前没有禁用设备。';
+  } catch (e) {
+    document.getElementById('loginErr').textContent = e.message;
+  }
+}
+
+async function toggleDevice(action) {
+  const deviceId = document.getElementById('devId').value.trim();
+  if (!deviceId) return alert('请填写设备ID');
+  const res = await fetch('/api/admin', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-admin-password': password },
+    body: JSON.stringify({ action, deviceId }),
+  });
+  const data = await res.json();
+  if (!res.ok) return alert(data.error || '操作失败');
+  alert(action === 'disable' ? '已禁用' : '已恢复');
+  loadData();
+}
+</script>
+</body>
+</html>
