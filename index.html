@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>小星星故事屋</title>
+<style>
+  :root {
+    --bg1: #e8f4ff; --bg2: #fff4e6; --primary: #ff8c42; --primary-dark: #e6732a;
+    --card: #ffffff; --text: #2c3e50; --muted: #7f8c8d; --radius: 18px;
+  }
+  body.theme-girl {
+    --bg1: #ffeef5; --bg2: #e8fff6; --primary: #ff6fa5; --primary-dark: #e6558c;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+    background: linear-gradient(160deg, var(--bg1), var(--bg2));
+    color: var(--text); min-height: 100vh; padding: 16px;
+    transition: background 0.4s;
+  }
+  .app { max-width: 480px; margin: 0 auto; }
+  header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+  h1 { font-size: 22px; margin: 0; }
+  .style-toggle { display: flex; gap: 6px; }
+  .style-toggle button {
+    border: none; border-radius: 20px; padding: 6px 12px; font-size: 13px;
+    background: var(--card); color: var(--text); box-shadow: 0 2px 6px rgba(0,0,0,0.08);
+  }
+  .style-toggle button.active { background: var(--primary); color: #fff; }
+  .card {
+    background: var(--card); border-radius: var(--radius); padding: 16px;
+    margin-bottom: 14px; box-shadow: 0 4px 16px rgba(0,0,0,0.06);
+  }
+  label { display: block; font-size: 14px; color: var(--muted); margin: 10px 0 6px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip {
+    padding: 8px 14px; border-radius: 20px; border: 2px solid transparent;
+    background: #f1f5f9; font-size: 14px; color: var(--text);
+  }
+  .chip.active { border-color: var(--primary); background: var(--bg1); color: var(--primary-dark); font-weight: 600; }
+  input[type="text"] {
+    width: 100%; padding: 12px; border-radius: 12px; border: 1px solid #dce3ea;
+    font-size: 15px; background: #fafcff;
+  }
+  .btn-primary {
+    width: 100%; padding: 16px; border: none; border-radius: 16px; font-size: 18px; font-weight: 700;
+    background: var(--primary); color: #fff; box-shadow: 0 6px 18px rgba(255,140,66,0.35);
+    margin-top: 8px;
+  }
+  .btn-primary:disabled { opacity: 0.6; }
+  .btn-secondary {
+    padding: 12px 16px; border: none; border-radius: 14px; font-size: 15px;
+    background: var(--card); color: var(--text); box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+  }
+  .row { display: flex; gap: 10px; margin-top: 10px; }
+  .row > * { flex: 1; }
+  #status { text-align: center; font-size: 14px; color: var(--muted); margin: 10px 0; }
+  .story-text { font-size: 18px; line-height: 1.9; white-space: pre-wrap; }
+  .question { margin-top: 14px; padding: 12px; border-radius: 12px; background: var(--bg2); font-size: 15px; }
+  .story-item {
+    display: flex; justify-content: space-between; align-items: center; padding: 12px 0;
+    border-bottom: 1px solid #eef2f6; gap: 10px;
+  }
+  .story-item:last-child { border-bottom: none; }
+  .story-item .meta { flex: 1; min-width: 0; }
+  .story-item .title { font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .story-item .date { font-size: 12px; color: var(--muted); }
+  .story-item button { border: none; background: #f1f5f9; border-radius: 10px; padding: 8px 10px; font-size: 13px; }
+  .hidden { display: none !important; }
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.45); display: flex; align-items: center;
+    justify-content: center; padding: 20px; z-index: 50;
+  }
+  .modal { background: #fff; border-radius: 20px; padding: 20px; width: 100%; max-width: 420px; max-height: 80vh; overflow-y: auto; }
+  .switch-row { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; }
+  .admin-link { font-size: 12px; color: var(--muted); text-align: center; margin-top: 20px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>🌙 小星星故事屋</h1>
+    <div class="style-toggle">
+      <button id="themeBoy" class="active" onclick="setTheme('boy')">男宝</button>
+      <button id="themeGirl" onclick="setTheme('girl')">女宝</button>
+    </div>
+  </header>
+
+  <div id="msgBanner" class="card hidden" style="background:#fff3cd;color:#856404;"></div>
+
+  <!-- 首页表单 -->
+  <div id="homeView">
+    <div class="card">
+      <label>宝宝年龄</label>
+      <div class="chips" id="ageChips">
+        <div class="chip" data-v="1~2">1~2岁</div>
+        <div class="chip" data-v="2~3">2~3岁</div>
+        <div class="chip active" data-v="3~4">3~4岁</div>
+        <div class="chip" data-v="4~5">4~5岁</div>
+      </div>
+
+      <label>故事时长</label>
+      <div class="chips" id="durationChips">
+        <div class="chip active" data-v="3">3分钟</div>
+        <div class="chip" data-v="5">5分钟</div>
+        <div class="chip" data-v="10">10分钟</div>
+      </div>
+
+      <label>故事主题</label>
+      <div class="chips" id="themeChips"></div>
+
+      <label>主角名字（选填）</label>
+      <input type="text" id="protagonists" placeholder="不填则让 AI 自由发挥，多个用逗号隔开">
+
+      <label>配角名字（选填）</label>
+      <input type="text" id="supporting" placeholder="多个用逗号隔开">
+
+      <label>英语夹杂</label>
+      <div class="chips" id="englishChips">
+        <div class="chip active" data-v="off">纯中文</div>
+        <div class="chip" data-v="rare">极少单词</div>
+        <div class="chip" data-v="medium">适量单词</div>
+        <div class="chip" data-v="phrase">短句穿插</div>
+        <div class="chip" data-v="full">全英文</div>
+      </div>
+
+      <div class="switch-row">
+        <span>🌙 睡前模式（哄睡，不提问）</span>
+        <input type="checkbox" id="bedtime" style="width:22px;height:22px;">
+      </div>
+    </div>
+
+    <button class="btn-primary" id="generateBtn" onclick="generateStory()">生成故事</button>
+    <div class="row">
+      <button class="btn-secondary" onclick="showLibrary()">📚 故事库</button>
+    </div>
+    <div id="status"></div>
+  </div>
+
+  <!-- 播放页 -->
+  <div id="storyView" class="hidden">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong id="storyTitle"></strong>
+        <button class="btn-secondary" style="padding:8px 12px;font-size:13px;" onclick="stopAudio();showHome()">返回</button>
+      </div>
+      <div id="storyText" class="story-text" style="margin-top:14px;"></div>
+      <div id="storyQuestion" class="question hidden"></div>
+      <div id="audioArea" style="margin-top:16px;"></div>
+      <div class="row">
+        <button class="btn-secondary" onclick="generateStory()">再讲一个</button>
+        <button class="btn-secondary" onclick="showLibrary()">故事库</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 故事库 -->
+  <div id="libraryView" class="hidden">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong>📚 本机故事库</strong>
+        <button class="btn-secondary" style="padding:8px 12px;font-size:13px;" onclick="showHome()">返回</button>
+      </div>
+      <div id="libraryList" style="margin-top:10px;"></div>
+    </div>
+  </div>
+
+  <div class="admin-link">👤 管理入口：/admin.html</div>
+</div>
+
+<script>
+const DEFAULT_THEMES = ['友谊','勇敢','分享','诚实','好奇心','克服害怕','睡前安抚','日常好习惯'];
+const DEFAULT_AGE = '3~4', DEFAULT_DURATION = '3', DEFAULT_ENGLISH = 'off';
+
+let deviceId = localStorage.getItem('story_device_id');
+if (!deviceId) {
+  deviceId = 'dev-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  localStorage.setItem('story_device_id', deviceId);
+}
+
+let themes = JSON.parse(localStorage.getItem('story_themes') || 'null') || [...DEFAULT_THEMES];
+let audioPlayer = null;
+
+function setTheme(t) {
+  document.body.classList.toggle('theme-girl', t === 'girl');
+  document.getElementById('themeBoy').classList.toggle('active', t === 'boy');
+  document.getElementById('themeGirl').classList.toggle('active', t === 'girl');
+  localStorage.setItem('story_theme', t);
+}
+setTheme(localStorage.getItem('story_theme') || 'boy');
+
+function initChips(containerId, onChange) {
+  const el = document.getElementById(containerId);
+  el.addEventListener('click', e => {
+    const chip = e.target.closest('.chip');
+    if (!chip) return;
+    el.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+    chip.classList.add('active');
+    if (onChange) onChange(chip.dataset.v);
+  });
+}
+initChips('ageChips');
+initChips('durationChips');
+initChips('englishChips');
+
+function renderThemes() {
+  const el = document.getElementById('themeChips');
+  el.innerHTML = themes.map((t, i) => `<div class="chip ${i===0?'active':''}" data-v="${t}">${t}</div>`).join('');
+}
+renderThemes();
+initChips('themeChips');
+
+function getChipValue(id) {
+  const el = document.querySelector(`#${id} .chip.active`);
+  return el ? el.dataset.v : null;
+}
+
+function showHome() {
+  document.getElementById('homeView').classList.remove('hidden');
+  document.getElementById('storyView').classList.add('hidden');
+  document.getElementById('libraryView').classList.add('hidden');
+}
+function showStory() {
+  document.getElementById('homeView').classList.add('hidden');
+  document.getElementById('storyView').classList.remove('hidden');
+  document.getElementById('libraryView').classList.add('hidden');
+}
+function showLibrary() {
+  document.getElementById('homeView').classList.add('hidden');
+  document.getElementById('storyView').classList.add('hidden');
+  document.getElementById('libraryView').classList.remove('hidden');
+  renderLibrary();
+}
+
+function stopAudio() {
+  if (audioPlayer) { audioPlayer.pause(); audioPlayer = null; }
+}
+
+function b64ToBlob(b64, type='audio/mpeg') {
+  const bin = atob(b64);
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type });
+}
+
+function renderAudio(base64) {
+  const area = document.getElementById('audioArea');
+  area.innerHTML = '';
+  if (!base64) return;
+  const blob = b64ToBlob(base64);
+  const url = URL.createObjectURL(blob);
+  const audio = new Audio(url);
+  audio.controls = true;
+  audio.style.width = '100%';
+  audioPlayer = audio;
+  area.appendChild(audio);
+}
+
+async function generateStory() {
+  const btn = document.getElementById('generateBtn');
+  const status = document.getElementById('status');
+  if (btn) btn.disabled = true;
+  status.textContent = '正在写故事……';
+
+  const payload = {
+    deviceId,
+    age: getChipValue('ageChips') || DEFAULT_AGE,
+    duration: Number(getChipValue('durationChips') || DEFAULT_DURATION),
+    theme: getChipValue('themeChips') || themes[0],
+    protagonists: document.getElementById('protagonists')?.value || '',
+    supporting: document.getElementById('supporting')?.value || '',
+    englishLevel: getChipValue('englishChips') || DEFAULT_ENGLISH,
+    bedtime: document.getElementById('bedtime')?.checked || false,
+  };
+
+  try {
+    const res = await fetch('/api/story', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '生成失败');
+
+    status.textContent = '正在合成语音……';
+    const story = data.story;
+    document.getElementById('storyTitle').textContent = `✨ ${payload.theme} · ${payload.duration}分钟`;
+    document.getElementById('storyText').textContent = story;
+    renderAudio(data.audio);
+
+    // 聊一聊
+    const qBox = document.getElementById('storyQuestion');
+    const qMatch = story.match(/(聊一聊|想一想|问题)[：:]\s*([\s\S]+)$/);
+    if (!payload.bedtime && qMatch) {
+      qBox.textContent = '💬 ' + qMatch[2].trim();
+      qBox.classList.remove('hidden');
+    } else {
+      qBox.classList.add('hidden');
+    }
+
+    // 存本地
+    const lib = JSON.parse(localStorage.getItem('story_library') || '[]');
+    lib.unshift({
+      id: Date.now(), title: payload.theme + ' · ' + payload.duration + '分钟',
+      story, audio: data.audio, date: new Date().toLocaleString('zh-CN')
+    });
+    localStorage.setItem('story_library', JSON.stringify(lib.slice(0, 50)));
+
+    showStory();
+  } catch (err) {
+    status.textContent = '生成失败：' + err.message;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderLibrary() {
+  const lib = JSON.parse(localStorage.getItem('story_library') || '[]');
+  const list = document.getElementById('libraryList');
+  if (!lib.length) {
+    list.innerHTML = '<div style="color:#999;padding:20px 0;text-align:center;">还没有故事，先去生成一个吧</div>';
+    return;
+  }
+  list.innerHTML = lib.map((it, idx) => `
+    <div class="story-item">
+      <div class="meta">
+        <div class="title">${it.title}</div>
+        <div class="date">${it.date}</div>
+      </div>
+      <button onclick="openStoryFromLib(${idx})">播放</button>
+      <button onclick="deleteStory(${idx})">删除</button>
+    </div>
+  `).join('');
+}
+
+function openStoryFromLib(idx) {
+  const lib = JSON.parse(localStorage.getItem('story_library') || '[]');
+  const it = lib[idx];
+  if (!it) return;
+  document.getElementById('storyTitle').textContent = it.title;
+  document.getElementById('storyText').textContent = it.story;
+  document.getElementById('storyQuestion').classList.add('hidden');
+  renderAudio(it.audio);
+  showStory();
+}
+function deleteStory(idx) {
+  const lib = JSON.parse(localStorage.getItem('story_library') || '[]');
+  lib.splice(idx, 1);
+  localStorage.setItem('story_library', JSON.stringify(lib));
+  renderLibrary();
+}
+</script>
+</body>
+</html>
