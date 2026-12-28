@@ -1,0 +1,244 @@
+// functions/api/story.js
+const DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions';
+const DOUBAO_TTS_URL = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
+const DOUBAO_VOICE = 'multi_female_shaoergushi_v3_uranus_bigtts';
+const DOUBAO_CLUSTER = 'volcano_tts';
+
+const LIMITS = {
+  deviceDaily: 20,
+  deviceMonthly: 100,
+  globalDaily: 100,
+  globalMonthly: 500,
+};
+
+function todayKey() {
+  const d = new Date();
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+function monthKey() {
+  const d = new Date();
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+async function kvGet(kv, key) {
+  const v = await kv.get(key);
+  return v === null || v === undefined ? 0 : Number(v);
+}
+
+async function checkLimits(kv, deviceId, expireDate) {
+  if (expireDate && new Date().toISOString().slice(0, 10) > expireDate) {
+    return { ok: false, reason: '服务已到期，请联系管理员续期。' };
+  }
+
+  const day = todayKey();
+  const month = monthKey();
+
+  const keys = {
+    devDayKey: `dev:${deviceId}:d:${day}`,
+    devMonthKey: `dev:${deviceId}:m:${month}`,
+    globalDayKey: `global:d:${day}`,
+    globalMonthKey: `global:m:${month}`,
+  };
+
+  const [dd, dm, gd, gm] = await Promise.all([
+    kvGet(kv, keys.devDayKey),
+    kvGet(kv, keys.devMonthKey),
+    kvGet(kv, keys.globalDayKey),
+    kvGet(kv, keys.globalMonthKey),
+  ]);
+
+  if (dd >= LIMITS.deviceDaily) return { ok: false, reason: '本设备今日额度已用完（20个）。' };
+  if (dm >= LIMITS.deviceMonthly) return { ok: false, reason: '本设备本月额度已用完（100个）。' };
+  if (gd >= LIMITS.globalDaily) return { ok: false, reason: '全局今日额度已用完，明天再来。' };
+  if (gm >= LIMITS.globalMonthly) return { ok: false, reason: '全局本月额度已用完，请等待管理员调整。' };
+
+  return { ok: true, keys };
+}
+
+async function recordUsage(kv, keys, chars) {
+  // EdgeOne KV 基础接口没有 incr，用 get + put 读写
+  const current = await Promise.all([
+    kvGet(kv, keys.devDayKey),
+    kvGet(kv, keys.devMonthKey),
+    kvGet(kv, keys.globalDayKey),
+    kvGet(kv, keys.globalMonthKey),
+  ]);
+  await Promise.all([
+    kv.put(keys.devDayKey, String(current[0] + 1)),
+    kv.put(keys.devMonthKey, String(current[1] + 1)),
+    kv.put(keys.globalDayKey, String(current[2] + 1)),
+    kv.put(keys.globalMonthKey, String(current[3] + 1)),
+  ]);
+
+  if (chars > 0) {
+    const day = todayKey();
+    const month = monthKey();
+    const ttsDayKey = `tts:global:d:${day}`;
+    const ttsMonthKey = `tts:global:m:${month}`;
+    const [td, tm] = await Promise.all([kvGet(kv, ttsDayKey), kvGet(kv, ttsMonthKey)]);
+    await Promise.all([
+      kv.put(ttsDayKey, String(td + chars)),
+      kv.put(ttsMonthKey, String(tm + chars)),
+    ]);
+  }
+}
+
+function buildPrompt(body) {
+  const {
+    age = '3~4',
+    duration = 3,
+    theme = '友谊',
+    protagonists = '',
+    supporting = '',
+    englishLevel = 'off',
+    bedtime = false,
+  } = body;
+
+  const durationMap = { 3: '600-750字', 5: '1000-1250字', 10: '2000-2500字' };
+  const englishMap = {
+    off: '纯中文，不要夹杂英文。',
+    rare: '每段最多自然穿插1个常见英文单词，并紧跟中文解释。',
+    medium: '每段自然穿插2-3个常见英文单词。',
+    phrase: '偶尔穿插一句简单英文短句（如 Let us go!）。',
+    full: '整篇用简单英文写作，适合英语启蒙。',
+  };
+
+  let roleText = '';
+  if (protagonists.trim()) roleText += `主角名字：${protagonists.trim()}。`;
+  else roleText += '主角名字由你自由发挥。';
+  if (supporting.trim()) roleText += `配角名字：${supporting.trim()}。`;
+
+  const bedtimeText = bedtime
+    ? '这是睡前故事：节奏缓慢，冲突轻微，结尾加入哄睡引导（让孩子闭眼、慢慢呼吸），不要提问。'
+    : '故事结尾附1-2个开放式的“聊一聊”小问题，供家长和孩子互动。';
+
+  return `你是一位儿童故事作家。请写一个适合${age}岁儿童听的故事。
+主题：${theme}
+时长约${duration}分钟，篇幅约${durationMap[duration] || '600-750字'}。
+${roleText}
+语言要求：${englishMap[englishLevel] || englishMap.off}
+${bedtimeText}
+要求：温暖、积极、不包含暴力血腥死亡等不适合儿童的内容。只输出故事正文${bedtime ? '' : '和结尾问题'}，不要输出标题和多余说明。`;
+}
+
+async function generateStory(prompt, apiKey) {
+  const res = await fetch(DEEPSEEK_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: 'deepseek-chat',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.9,
+    }),
+  });
+  if (!res.ok) throw new Error('DeepSeek error: ' + (await res.text()));
+  const data = await res.json();
+  return data.choices?.[0]?.message?.content?.trim() || '';
+}
+
+function arrayBufferToBase64(buffer) {
+  let binary = '';
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function synthesizeSpeech(text, appId, accessToken) {
+  const body = {
+    user: { uid: 'storyteller' },
+    req_params: {
+      text,
+      speaker: DOUBAO_VOICE,
+      audio_params: { format: 'mp3', sample_rate: 24000 },
+      additions: JSON.stringify({ disable_markdown_filter: true }),
+    },
+  };
+
+  const res = await fetch(DOUBAO_TTS_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer;${accessToken}`,
+      'X-Api-App-Id': appId,
+      'X-Api-Access-Key': accessToken,
+      'X-Api-Cluster': DOUBAO_CLUSTER,
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) throw new Error('Doubao TTS error: ' + (await res.text()));
+  const buf = await res.arrayBuffer();
+  return arrayBufferToBase64(buf);
+}
+
+export async function onRequestPost(context) {
+  const { request, env } = context;
+  const kv = env.STORY_KV;
+  if (!kv) {
+    return new Response(JSON.stringify({ error: 'KV 未绑定' }), {
+      status: 500,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
+
+  let body = {};
+  try {
+    body = await request.json();
+  } catch (e) {}
+
+  const deviceId = (body.deviceId || '').slice(0, 64) || 'unknown';
+
+  try {
+    const expireDate = env.EXPIRE_DATE || '';
+    const limit = await checkLimits(kv, deviceId, expireDate);
+    if (!limit.ok) {
+      return new Response(JSON.stringify({ error: limit.reason }), {
+        status: 429,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+
+    const prompt = buildPrompt(body);
+    const story = await generateStory(prompt, env.DEEPSEEK_API_KEY);
+    const chars = story.length;
+
+    await recordUsage(kv, limit.keys, chars);
+
+    const audioBase64 = await synthesizeSpeech(
+      story,
+      env.DOUBAO_APP_ID,
+      env.DOUBAO_API_KEY
+    );
+
+    return new Response(
+      JSON.stringify({
+        story,
+        audio: audioBase64,
+        chars,
+        estimatedCost: ((chars * 2 / 10000) * 1.5 + 0.007).toFixed(4),
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  } catch (err) {
+    return new Response(JSON.stringify({ error: err.message || '生成失败' }), {
+      status: 500,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
+}
+
+export async function onRequest(context) {
+  if (context.request.method !== 'POST') {
+    return new Response(JSON.stringify({ error: 'Method not allowed' }), {
+      status: 405,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
+  return onRequestPost(context);
+}
