@@ -1,4 +1,6 @@
 // functions/api/admin.js
+import { getStore } from "@edgeone/pages-blob";
+
 function todayKey() {
   const d = new Date();
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
@@ -8,8 +10,8 @@ function monthKey() {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
-async function kvGet(kv, key) {
-  const v = await kv.get(key);
+async function blobGet(store, key) {
+  const v = await store.get(key, { consistency: 'strong' });
   return v === null || v === undefined ? 0 : Number(v);
 }
 
@@ -31,25 +33,25 @@ function checkAuth(request, env) {
 
 export async function onRequest(context) {
   const { request, env } = context;
-  const kv = env.STORY_KV;
-  if (!kv) return jsonResponse({ error: 'KV 未绑定' }, 500);
 
   if (!checkAuth(request, env)) {
     return jsonResponse({ error: '未授权' }, 401);
   }
+
+  const store = getStore('story-store');
 
   if (request.method === 'GET') {
     const day = todayKey();
     const month = monthKey();
 
     const [globalDay, globalMonth, ttsDay, ttsMonth] = await Promise.all([
-      kvGet(kv, `global:d:${day}`),
-      kvGet(kv, `global:m:${month}`),
-      kvGet(kv, `tts:global:d:${day}`),
-      kvGet(kv, `tts:global:m:${month}`),
+      blobGet(store, `global:d:${day}`),
+      blobGet(store, `global:m:${month}`),
+      blobGet(store, `tts:global:d:${day}`),
+      blobGet(store, `tts:global:m:${month}`),
     ]);
 
-    const disabledRaw = await kv.get('disabled_devices');
+    const disabledRaw = await store.get('disabled_devices', { consistency: 'strong' });
     let disabled = [];
     if (disabledRaw) {
       try {
@@ -86,7 +88,7 @@ export async function onRequest(context) {
     const { action, deviceId } = body || {};
     if (!deviceId) return jsonResponse({ error: '缺少设备ID' }, 400);
 
-    const disabledRaw = await kv.get('disabled_devices');
+    const disabledRaw = await store.get('disabled_devices', { consistency: 'strong' });
     let disabled = [];
     if (disabledRaw) {
       try {
@@ -105,7 +107,7 @@ export async function onRequest(context) {
       return jsonResponse({ error: '未知操作' }, 400);
     }
 
-    await kv.put('disabled_devices', JSON.stringify(disabled));
+    await store.set('disabled_devices', JSON.stringify(disabled));
     return jsonResponse({ ok: true, disabled });
   }
 
