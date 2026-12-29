@@ -2,8 +2,8 @@
 import { getStore } from "@edgeone/pages-blob";
 
 const DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions';
-const DOUBAO_TTS_URL = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
-const DOUBAO_VOICE = 'multi_female_shaoergushi_v3_uranus_bigtts';
+const DEEPSEEK_TTS_URL = 'https://api.deepseek.com/v1/tools/tts';
+const DEEPSEEK_TTS_VOICE = 'stella';
 
 const LIMITS = {
   deviceDaily: 20,
@@ -31,7 +31,6 @@ async function checkLimits(store, deviceId, expireDate) {
     return { ok: false, reason: '服务已到期，请联系管理员续期。' };
   }
 
-  // 检查设备是否被禁用
   const disabledRaw = await store.get('disabled_devices', { consistency: 'strong' });
   if (disabledRaw) {
     try {
@@ -164,27 +163,24 @@ function arrayBufferToBase64(buffer) {
 }
 
 async function synthesizeSpeech(text, apiKey) {
-  const body = {
-    user: { uid: 'storyteller' },
-    req_params: {
-      text,
-      speaker: DOUBAO_VOICE,
-      audio_params: { format: 'mp3', sample_rate: 24000 },
-      additions: JSON.stringify({ disable_markdown_filter: true }),
-    },
-  };
-
-  const res = await fetch(DOUBAO_TTS_URL, {
+  const res = await fetch(DEEPSEEK_TTS_URL, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'X-Api-Key': apiKey,
-      'X-Api-Resource-Id': 'seed-tts-3.0',
+      Authorization: `Bearer ${apiKey}`,
     },
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      text,
+      voice_id: DEEPSEEK_TTS_VOICE,
+      format: 'wav',
+    }),
   });
 
-  if (!res.ok) throw new Error('Doubao TTS error: ' + (await res.text()));
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error('DeepSeek TTS error: ' + errText);
+  }
+
   const buf = await res.arrayBuffer();
   return arrayBufferToBase64(buf);
 }
@@ -216,7 +212,7 @@ export async function onRequestPost(context) {
 
     await recordUsage(store, limit.keys, chars);
 
-    const audioBase64 = await synthesizeSpeech(story, env.DOUBAO_API_KEY);
+    const audioBase64 = await synthesizeSpeech(story, env.DEEPSEEK_API_KEY);
 
     return new Response(
       JSON.stringify({
