@@ -2,8 +2,8 @@
 import { getStore } from "@edgeone/pages-blob";
 
 const DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions';
-const DEEPSEEK_TTS_URL = 'https://api.deepseek.com/v1/tools/tts';
 const DEEPSEEK_TTS_VOICE = 'stella';
+const SPEECH_TTL_MS = 15 * 60 * 1000;
 
 const LIMITS = {
   deviceDaily: 20,
@@ -21,9 +21,16 @@ function monthKey() {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
+function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  });
+}
+
 async function blobGet(store, key) {
   const v = await store.get(key, { consistency: 'strong' });
-  return v === null || v === undefined ? 0 : Number(v);
+  return v === null || v === undefined ? 0 : Number(v) || 0;
 }
 
 async function checkLimits(store, deviceId, expireDate) {
@@ -43,7 +50,6 @@ async function checkLimits(store, deviceId, expireDate) {
 
   const day = todayKey();
   const month = monthKey();
-
   const keys = {
     devDayKey: `dev:${deviceId}:d:${day}`,
     devMonthKey: `dev:${deviceId}:m:${month}`,
@@ -66,7 +72,8 @@ async function checkLimits(store, deviceId, expireDate) {
   return { ok: true, keys };
 }
 
-async function recordUsage(store, keys, chars) {
+// 额度按“成功生成的故事”计数；TTS 字符数单独按实际开始合成的文本记账。
+async function recordStoryUsage(store, keys) {
   const current = await Promise.all([
     blobGet(store, keys.devDayKey),
     blobGet(store, keys.devMonthKey),
@@ -79,33 +86,54 @@ async function recordUsage(store, keys, chars) {
     store.set(keys.globalDayKey, String(current[2] + 1)),
     store.set(keys.globalMonthKey, String(current[3] + 1)),
   ]);
+}
 
-  if (chars > 0) {
-    const day = todayKey();
-    const month = monthKey();
-    const ttsDayKey = `tts:global:d:${day}`;
-    const ttsMonthKey = `tts:global:m:${month}`;
-    const [td, tm] = await Promise.all([
-      blobGet(store, ttsDayKey),
-      blobGet(store, ttsMonthKey),
-    ]);
-    await Promise.all([
-      store.set(ttsDayKey, String(td + chars)),
-      store.set(ttsMonthKey, String(tm + chars)),
-    ]);
+async function recordTtsUsage(store, billedChars) {
+  if (!(billedChars > 0)) return;
+  const day = todayKey();
+  const month = monthKey();
+  const ttsDayKey = `tts:global:d:${day}`;
+  const ttsMonthKey = `tts:global:m:${month}`;
+  const [td, tm] = await Promise.all([
+    blobGet(store, ttsDayKey),
+    blobGet(store, ttsMonthKey),
+  ]);
+  await Promise.all([
+    store.set(ttsDayKey, String(td + billedChars)),
+    store.set(ttsMonthKey, String(tm + billedChars)),
+  ]);
+}
+
+// DeepSeek TTS 计费：汉字 2 个计费字符，其余字符 1 个。
+function countBilledChars(text) {
+  let billed = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    const isHan = (cp >= 0x3400 && cp <= 0x4DBF)
+      || (cp >= 0x4E00 && cp <= 0x9FFF)
+      || (cp >= 0xF900 && cp <= 0xFAFF)
+      || (cp >= 0x20000 && cp <= 0x2FA1F);
+    billed += isHan ? 2 : 1;
   }
+  return billed;
+}
+
+function makeSpeechToken() {
+  if (globalThis.crypto && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().replace(/-/g, '');
+  }
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 }
 
 function buildPrompt(body) {
-  const {
-    age = '3~4',
-    duration = 3,
-    theme = '友谊',
-    protagonists = '',
-    supporting = '',
-    englishLevel = 'off',
-    bedtime = false,
-  } = body;
+  const age = typeof body.age === 'string' ? body.age : '3~4';
+  const duration = body.duration ?? 3;
+  const theme = typeof body.theme === 'string' ? body.theme : '友谊';
+  const protagonists = typeof body.protagonists === 'string' ? body.protagonists : '';
+  const supporting = typeof body.supporting === 'string' ? body.supporting : '';
+  const englishLevel = typeof body.englishLevel === 'string' ? body.englishLevel : 'off';
+  const bedtime = body.bedtime === true;
 
   const durationMap = { 3: '600-750字', 5: '1000-1250字', 10: '2000-2500字' };
   const englishMap = {
@@ -147,78 +175,11 @@ async function generateStory(prompt, apiKey) {
       temperature: 0.9,
     }),
   });
-  if (!res.ok) throw new Error('DeepSeek error: ' + (await res.text()));
+  if (!res.ok) throw new Error('DeepSeek error: ' + (await res.text()).slice(0, 500));
   const data = await res.json();
-  return data.choices?.[0]?.message?.content?.trim() || '';
-}
-
-function arrayBufferToBase64(buffer) {
-  let binary = '';
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
-async function synthesizeSpeech(text, apiKey) {
-  const res = await fetch(DEEPSEEK_TTS_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      text,
-      voice_id: DEEPSEEK_TTS_VOICE,
-      format: 'wav',
-    }),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error('DeepSeek TTS error: ' + errText);
-  }
-
-  // DIAGNOSTIC BUILD — remove after capturing the upstream response shape.
-  const reader = res.body.getReader();
-  const first = await reader.read();
-  const describe = (value) => ({
-    tag: Object.prototype.toString.call(value),
-    ctor: value && value.constructor ? value.constructor.name : null,
-    type: typeof value,
-    length: value && typeof value.length === 'number' ? value.length : null,
-    byteLength: value && typeof value.byteLength === 'number' ? value.byteLength : null,
-    keys: value && typeof value === 'object' ? Object.keys(value).slice(0, 12) : null,
-  });
-  const diag = {
-    status: res.status,
-    contentType: res.headers.get('content-type'),
-    contentLength: res.headers.get('content-length'),
-    transferEncoding: res.headers.get('transfer-encoding'),
-    contentEncoding: res.headers.get('content-encoding'),
-    body: describe(res.body),
-    reader: describe(reader),
-    firstDone: first.done,
-    firstValue: first.done ? null : describe(first.value),
-  };
-  let chunkCount = first.done ? 0 : 1;
-  let reportedBytes = first.done ? 0 : (first.value.byteLength ?? first.value.length ?? 0);
-  let readError = null;
-  if (!first.done) {
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunkCount += 1;
-        reportedBytes += value.byteLength ?? value.length ?? 0;
-      }
-    } catch (e) {
-      readError = e && e.message ? e.message : String(e);
-    }
-  }
-  throw new Error('DIAG_TTS ' + JSON.stringify({ ...diag, chunkCount, reportedBytes, readError }));
+  const story = data.choices?.[0]?.message?.content?.trim() || '';
+  if (!story) throw new Error('故事生成结果为空，请重试。');
+  return story;
 }
 
 export async function onRequestPost(context) {
@@ -226,53 +187,46 @@ export async function onRequestPost(context) {
 
   let body = {};
   try {
-    body = await request.json();
+    const parsed = await request.json();
+    if (parsed && typeof parsed === 'object') body = parsed;
   } catch (e) {}
 
-  const deviceId = (body.deviceId || '').slice(0, 64) || 'unknown';
+  const rawDeviceId = typeof body.deviceId === 'string' ? body.deviceId : '';
+  const deviceId = rawDeviceId.slice(0, 64) || 'unknown';
 
   try {
+    if (!env.DEEPSEEK_API_KEY) throw new Error('服务端尚未配置 DeepSeek API Key。');
     const store = getStore('story-store');
-    const expireDate = env.EXPIRE_DATE || '';
-    const limit = await checkLimits(store, deviceId, expireDate);
-    if (!limit.ok) {
-      return new Response(JSON.stringify({ error: limit.reason }), {
-        status: 429,
-        headers: { 'content-type': 'application/json' },
-      });
-    }
+    const limit = await checkLimits(store, deviceId, env.EXPIRE_DATE || '');
+    if (!limit.ok) return jsonResponse({ error: limit.reason }, 429);
 
     const prompt = buildPrompt(body);
     const story = await generateStory(prompt, env.DEEPSEEK_API_KEY);
     const chars = story.length;
+    const billedChars = countBilledChars(story);
 
-    await recordUsage(store, limit.keys, chars);
+    await recordStoryUsage(store, limit.keys);
 
-    const audioBase64 = await synthesizeSpeech(story, env.DEEPSEEK_API_KEY);
+    // 一次性、短期有效的语音凭证：/api/tts 只能合成服务端刚生成的故事，不能作为任意文本的免费代理。
+    const token = makeSpeechToken();
+    const job = { deviceId, text: story, billedChars, createdAt: Date.now() };
+    await store.set(`speech:${token}`, JSON.stringify(job));
 
-    return new Response(
-      JSON.stringify({
-        story,
-        audio: audioBase64,
-        chars,
-        estimatedCost: ((chars * 2 / 10000) * 1.5 + 0.007).toFixed(4),
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } }
-    );
-  } catch (err) {
-    return new Response(JSON.stringify({ error: err.message || '生成失败' }), {
-      status: 500,
-      headers: { 'content-type': 'application/json' },
+    return jsonResponse({
+      story,
+      chars,
+      billedChars,
+      estimatedCost: ((billedChars / 10000) * 1.5 + 0.007).toFixed(4),
+      speech: { token, expiresIn: Math.floor(SPEECH_TTL_MS / 1000) },
     });
+  } catch (err) {
+    return jsonResponse({ error: err && err.message ? err.message : '生成失败' }, 500);
   }
 }
 
 export async function onRequest(context) {
   if (context.request.method !== 'POST') {
-    return new Response(JSON.stringify({ error: 'Method not allowed' }), {
-      status: 405,
-      headers: { 'content-type': 'application/json' },
-    });
+    return jsonResponse({ error: 'Method not allowed' }, 405);
   }
   return onRequestPost(context);
 }
