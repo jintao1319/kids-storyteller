@@ -3,7 +3,7 @@ import { getStore } from "@edgeone/pages-blob";
 
 const DEEPSEEK_TTS_URL = 'https://api.deepseek.com/v1/tools/tts';
 const DEEPSEEK_TTS_VOICE = 'stella';
-const SPEECH_TTL_MS = 15 * 60 * 1000;
+const SPEECH_TTL_MS = 30 * 60 * 1000;
 
 function todayKey() {
   const d = new Date();
@@ -71,17 +71,21 @@ export async function onRequestPost(context) {
   const rawDeviceId = typeof body.deviceId === 'string' ? body.deviceId : '';
   const deviceId = rawDeviceId.slice(0, 64) || 'unknown';
   const token = typeof body.token === 'string' ? body.token : '';
+  const index = body.index;
 
   try {
     if (!/^[a-f0-9]{32,64}$/i.test(token)) {
       return jsonResponse({ error: '语音凭证无效，请重新生成故事。' }, 400);
     }
+    if (!Number.isInteger(index) || index < 0 || index >= 64) {
+      return jsonResponse({ error: '语音片段编号无效，请重新生成故事。' }, 400);
+    }
     if (!env.DEEPSEEK_API_KEY) throw new Error('服务端尚未配置 DeepSeek API Key。');
 
     const store = getStore('story-store');
-    const jobKey = `speech:${token}`;
+    const jobKey = `speech:${token}:${index}`;
     const rawJob = await store.get(jobKey, { consistency: 'strong' });
-    if (!rawJob) return jsonResponse({ error: '语音凭证无效或已使用，请重新生成故事。' }, 404);
+    if (!rawJob) return jsonResponse({ error: '语音凭证无效或该段已使用，请重新生成故事。' }, 404);
 
     let job = null;
     try { job = JSON.parse(rawJob); } catch (e) {}
@@ -137,7 +141,7 @@ export async function onRequestPost(context) {
       ? job.billedChars
       : job.text.length;
 
-    // 使用一次后立即作废，避免同一凭证被反复拿去消耗 TTS 额度。
+    // 该段使用一次后立即作废，避免同一凭证被反复拿去消耗 TTS 额度。
     try { await store.delete(jobKey); } catch (e) {}
     try { await recordTtsUsage(store, billedChars); } catch (e) {}
 
