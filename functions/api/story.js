@@ -1,4 +1,6 @@
 // functions/api/story.js
+import { getStore } from "@edgeone/pages-blob";
+
 const DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions';
 const DOUBAO_TTS_URL = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
 const DOUBAO_VOICE = 'multi_female_shaoergushi_v3_uranus_bigtts';
@@ -19,14 +21,25 @@ function monthKey() {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
-async function kvGet(kv, key) {
-  const v = await kv.get(key);
+async function blobGet(store, key) {
+  const v = await store.get(key, { consistency: 'strong' });
   return v === null || v === undefined ? 0 : Number(v);
 }
 
-async function checkLimits(kv, deviceId, expireDate) {
+async function checkLimits(store, deviceId, expireDate) {
   if (expireDate && new Date().toISOString().slice(0, 10) > expireDate) {
     return { ok: false, reason: '服务已到期，请联系管理员续期。' };
+  }
+
+  // 检查设备是否被禁用
+  const disabledRaw = await store.get('disabled_devices', { consistency: 'strong' });
+  if (disabledRaw) {
+    try {
+      const disabled = JSON.parse(disabledRaw);
+      if (Array.isArray(disabled) && disabled.includes(deviceId)) {
+        return { ok: false, reason: '该设备已被管理员禁用。' };
+      }
+    } catch (e) {}
   }
 
   const day = todayKey();
@@ -40,10 +53,10 @@ async function checkLimits(kv, deviceId, expireDate) {
   };
 
   const [dd, dm, gd, gm] = await Promise.all([
-    kvGet(kv, keys.devDayKey),
-    kvGet(kv, keys.devMonthKey),
-    kvGet(kv, keys.globalDayKey),
-    kvGet(kv, keys.globalMonthKey),
+    blobGet(store, keys.devDayKey),
+    blobGet(store, keys.devMonthKey),
+    blobGet(store, keys.globalDayKey),
+    blobGet(store, keys.globalMonthKey),
   ]);
 
   if (dd >= LIMITS.deviceDaily) return { ok: false, reason: '本设备今日额度已用完（20个）。' };
@@ -54,18 +67,18 @@ async function checkLimits(kv, deviceId, expireDate) {
   return { ok: true, keys };
 }
 
-async function recordUsage(kv, keys, chars) {
+async function recordUsage(store, keys, chars) {
   const current = await Promise.all([
-    kvGet(kv, keys.devDayKey),
-    kvGet(kv, keys.devMonthKey),
-    kvGet(kv, keys.globalDayKey),
-    kvGet(kv, keys.globalMonthKey),
+    blobGet(store, keys.devDayKey),
+    blobGet(store, keys.devMonthKey),
+    blobGet(store, keys.globalDayKey),
+    blobGet(store, keys.globalMonthKey),
   ]);
   await Promise.all([
-    kv.put(keys.devDayKey, String(current[0] + 1)),
-    kv.put(keys.devMonthKey, String(current[1] + 1)),
-    kv.put(keys.globalDayKey, String(current[2] + 1)),
-    kv.put(keys.globalMonthKey, String(current[3] + 1)),
+    store.set(keys.devDayKey, String(current[0] + 1)),
+    store.set(keys.devMonthKey, String(current[1] + 1)),
+    store.set(keys.globalDayKey, String(current[2] + 1)),
+    store.set(keys.globalMonthKey, String(current[3] + 1)),
   ]);
 
   if (chars > 0) {
@@ -73,10 +86,13 @@ async function recordUsage(kv, keys, chars) {
     const month = monthKey();
     const ttsDayKey = `tts:global:d:${day}`;
     const ttsMonthKey = `tts:global:m:${month}`;
-    const [td, tm] = await Promise.all([kvGet(kv, ttsDayKey), kvGet(kv, ttsMonthKey)]);
+    const [td, tm] = await Promise.all([
+      blobGet(store, ttsDayKey),
+      blobGet(store, ttsMonthKey),
+    ]);
     await Promise.all([
-      kv.put(ttsDayKey, String(td + chars)),
-      kv.put(ttsMonthKey, String(tm + chars)),
+      store.set(ttsDayKey, String(td + chars)),
+      store.set(ttsMonthKey, String(tm + chars)),
     ]);
   }
 }
@@ -174,13 +190,6 @@ async function synthesizeSpeech(text, apiKey) {
 
 export async function onRequestPost(context) {
   const { request, env } = context;
-  const kv = env.STORY_KV;
-  if (!kv) {
-    return new Response(JSON.stringify({ error: 'KV 未绑定' }), {
-      status: 500,
-      headers: { 'content-type': 'application/json' },
-    });
-  }
 
   let body = {};
   try {
@@ -190,8 +199,9 @@ export async function onRequestPost(context) {
   const deviceId = (body.deviceId || '').slice(0, 64) || 'unknown';
 
   try {
+    const store = getStore('story-store');
     const expireDate = env.EXPIRE_DATE || '';
-    const limit = await checkLimits(kv, deviceId, expireDate);
+    const limit = await checkLimits(store, deviceId, expireDate);
     if (!limit.ok) {
       return new Response(JSON.stringify({ error: limit.reason }), {
         status: 429,
@@ -203,7 +213,7 @@ export async function onRequestPost(context) {
     const story = await generateStory(prompt, env.DEEPSEEK_API_KEY);
     const chars = story.length;
 
-    await recordUsage(kv, limit.keys, chars);
+    await recordUsage(store, limit.keys, chars);
 
     const audioBase64 = await synthesizeSpeech(story, env.DOUBAO_API_KEY);
 
