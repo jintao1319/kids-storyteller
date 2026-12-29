@@ -3,7 +3,11 @@ import { getStore } from "@edgeone/pages-blob";
 
 const DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions';
 const DEEPSEEK_TTS_VOICE = 'stella';
-const SPEECH_TTL_MS = 15 * 60 * 1000;
+const SPEECH_TTL_MS = 30 * 60 * 1000;
+// 单次 EdgeOne 函数调用不适合合成/传输整篇 10 分钟音频（实测会在约 54 秒被重置）。
+// 按句/段切成小块：每块约不超过 450 个汉字，单块合成和二进制传输都留在安全时限内。
+const MAX_TTS_BILLED_PER_SEGMENT = 900;
+const MAX_TTS_SEGMENTS = 64;
 
 const LIMITS = {
   deviceDaily: 20,
@@ -118,6 +122,79 @@ function countBilledChars(text) {
   return billed;
 }
 
+function splitForTts(text, maxBilled = MAX_TTS_BILLED_PER_SEGMENT) {
+  const chars = Array.from(text.replace(/\r\n?/g, '\n'));
+  const units = [];
+  let sentence = '';
+  const softBreaks = '，,、：: \n';
+  const hardBreaks = '。！？!?；;…\n';
+
+  // 先保留标点，按句号/问号/叹号/分号/省略号/换行拆成句子单元；英文句点后接空白也算句末。
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    sentence += ch;
+    const isBoundary = hardBreaks.includes(ch)
+      || (ch === '.' && (i + 1 === chars.length || /\s/.test(chars[i + 1])));
+    if (isBoundary) {
+      units.push(sentence);
+      sentence = '';
+    }
+  }
+  if (sentence) units.push(sentence);
+
+  const segments = [];
+  let current = '';
+  let currentBilled = 0;
+  const flush = () => {
+    const piece = current.trim();
+    if (piece) segments.push(piece);
+    current = '';
+    currentBilled = 0;
+  };
+
+  for (const unit of units) {
+    let rest = unit;
+    while (rest.length) {
+      const unitBilled = countBilledChars(rest);
+      if (currentBilled + unitBilled <= maxBilled) {
+        current += rest;
+        currentBilled += unitBilled;
+        rest = '';
+        continue;
+      }
+      if (currentBilled > 0) {
+        flush();
+        continue;
+      }
+
+      // 极长的单句：先按计费字符硬切，再尽量回退到逗号、顿号、冒号或空格，让停顿更自然。
+      let take = '';
+      let takeBilled = 0;
+      for (const ch of rest) {
+        const chBilled = countBilledChars(ch);
+        if (take && takeBilled + chBilled > maxBilled) break;
+        take += ch;
+        takeBilled += chBilled;
+      }
+      if (!take) take = rest[0];
+      let cut = take.length;
+      if (cut < rest.length) {
+        for (let j = take.length - 1; j >= Math.floor(take.length * 0.55); j--) {
+          if (softBreaks.includes(take[j])) {
+            cut = j + 1;
+            break;
+          }
+        }
+      }
+      const piece = take.slice(0, cut).trim();
+      if (piece) segments.push(piece);
+      rest = take.slice(cut).trimStart();
+    }
+  }
+  flush();
+  return segments.length ? segments : [text.trim()];
+}
+
 function makeSpeechToken() {
   if (globalThis.crypto && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID().replace(/-/g, '');
@@ -207,17 +284,23 @@ export async function onRequestPost(context) {
 
     await recordStoryUsage(store, limit.keys);
 
-    // 一次性、短期有效的语音凭证：/api/tts 只能合成服务端刚生成的故事，不能作为任意文本的免费代理。
+    // 短期有效的语音凭证：每一段是独立的一次性凭证，只能合成服务端刚生成故事中的对应片段。
+    // 客户端按 index 逐段取回 WAV，在手机端拼成一个可连续播放、可拖动进度的完整文件。
     const token = makeSpeechToken();
-    const job = { deviceId, text: story, billedChars, createdAt: Date.now() };
-    await store.set(`speech:${token}`, JSON.stringify(job));
+    const segments = splitForTts(story);
+    if (segments.length > MAX_TTS_SEGMENTS) throw new Error('故事篇幅异常，请缩短时长后重试。');
+    const createdAt = Date.now();
+    await Promise.all(segments.map((text, index) => store.set(
+      `speech:${token}:${index}`,
+      JSON.stringify({ deviceId, text, billedChars: countBilledChars(text), createdAt, total: segments.length }),
+    )));
 
     return jsonResponse({
       story,
       chars,
       billedChars,
       estimatedCost: ((billedChars / 10000) * 1.5 + 0.007).toFixed(4),
-      speech: { token, expiresIn: Math.floor(SPEECH_TTL_MS / 1000) },
+      speech: { token, segments: segments.length, expiresIn: Math.floor(SPEECH_TTL_MS / 1000) },
     });
   } catch (err) {
     return jsonResponse({ error: err && err.message ? err.message : '生成失败' }, 500);
