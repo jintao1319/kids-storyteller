@@ -181,8 +181,33 @@ async function synthesizeSpeech(text, apiKey) {
     throw new Error('DeepSeek TTS error: ' + errText);
   }
 
-  const buf = await res.arrayBuffer();
-  return arrayBufferToBase64(buf);
+  // 流式读取，避免 EdgeOne arrayBuffer() 1MB 限制导致 OverSize
+  const reader = res.body.getReader();
+  const chunks = [];
+  let totalLength = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    totalLength += value.length;
+  }
+
+  const combined = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.length;
+  }
+
+  const base64 = arrayBufferToBase64(combined.buffer);
+
+  // EdgeOne 响应体上限 6MB，base64 膨胀约 4/3，这里提前拦截给出明确提示
+  if (base64.length > 6 * 1024 * 1024) {
+    throw new Error('音频过大（超过 EdgeOne 响应上限），请缩短故事时长或改用 WebSocket 流式 TTS。');
+  }
+
+  return base64;
 }
 
 export async function onRequestPost(context) {
