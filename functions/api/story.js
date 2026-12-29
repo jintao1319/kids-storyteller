@@ -181,33 +181,44 @@ async function synthesizeSpeech(text, apiKey) {
     throw new Error('DeepSeek TTS error: ' + errText);
   }
 
-  // 流式读取，避免 EdgeOne arrayBuffer() 1MB 限制导致 OverSize
+  // DIAGNOSTIC BUILD — remove after capturing the upstream response shape.
   const reader = res.body.getReader();
-  const chunks = [];
-  let totalLength = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    totalLength += value.length;
+  const first = await reader.read();
+  const describe = (value) => ({
+    tag: Object.prototype.toString.call(value),
+    ctor: value && value.constructor ? value.constructor.name : null,
+    type: typeof value,
+    length: value && typeof value.length === 'number' ? value.length : null,
+    byteLength: value && typeof value.byteLength === 'number' ? value.byteLength : null,
+    keys: value && typeof value === 'object' ? Object.keys(value).slice(0, 12) : null,
+  });
+  const diag = {
+    status: res.status,
+    contentType: res.headers.get('content-type'),
+    contentLength: res.headers.get('content-length'),
+    transferEncoding: res.headers.get('transfer-encoding'),
+    contentEncoding: res.headers.get('content-encoding'),
+    body: describe(res.body),
+    reader: describe(reader),
+    firstDone: first.done,
+    firstValue: first.done ? null : describe(first.value),
+  };
+  let chunkCount = first.done ? 0 : 1;
+  let reportedBytes = first.done ? 0 : (first.value.byteLength ?? first.value.length ?? 0);
+  let readError = null;
+  if (!first.done) {
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunkCount += 1;
+        reportedBytes += value.byteLength ?? value.length ?? 0;
+      }
+    } catch (e) {
+      readError = e && e.message ? e.message : String(e);
+    }
   }
-
-  const combined = new Uint8Array(totalLength);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.length;
-  }
-
-  const base64 = arrayBufferToBase64(combined.buffer);
-
-  // EdgeOne 响应体上限 6MB，base64 膨胀约 4/3，这里提前拦截给出明确提示
-  if (base64.length > 6 * 1024 * 1024) {
-    throw new Error('音频过大（超过 EdgeOne 响应上限），请缩短故事时长或改用 WebSocket 流式 TTS。');
-  }
-
-  return base64;
+  throw new Error('DIAG_TTS ' + JSON.stringify({ ...diag, chunkCount, reportedBytes, readError }));
 }
 
 export async function onRequestPost(context) {
