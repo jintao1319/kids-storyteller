@@ -179,6 +179,7 @@ async function synthesizeSpeech(text, apiKey) {
     headers: {
       'Content-Type': 'application/json',
       'X-Api-Key': apiKey,
+      'X-Api-Resource-Id': 'seed-tts-3.0',
     },
     body: JSON.stringify(body),
   });
