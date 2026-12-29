@@ -235,13 +235,13 @@ function renderQuestion(story, bedtime) {
   }
 }
 
-async function fetchSpeechAudio(deviceIdForSpeech, token) {
+async function fetchSpeechAudio(deviceIdForSpeech, token, index) {
   let res;
   try {
     res = await fetch('/api/tts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ deviceId: deviceIdForSpeech, token }),
+      body: JSON.stringify({ deviceId: deviceIdForSpeech, token, index }),
     });
   } catch (e) {
     throw new Error('网络连接失败，请检查网络后重试。');
@@ -271,7 +271,7 @@ async function fetchSpeechAudio(deviceIdForSpeech, token) {
   return blob.type ? blob : new Blob([blob], { type: 'audio/wav' });
 }
 
-async function normalizeWavBlob(blob) {
+async function inspectWavSegment(blob) {
   if (!blob || blob.size < 44) throw new Error('语音文件为空或不完整。');
   const head = await blob.slice(0, 44).arrayBuffer();
   const bytes = new Uint8Array(head);
@@ -283,17 +283,59 @@ async function normalizeWavBlob(blob) {
   if (view.getUint32(16, true) !== 16 || view.getUint16(20, true) !== 1 || tag(36, 40) !== 'data') {
     throw new Error('语音文件格式不受支持，请重试。');
   }
-
-  // DeepSeek 边合成边返回，流式 WAV 的 RIFF/data 长度是占位值 0xFFFFFFFF。
-  // 下载完成后按真实长度修正这两处，避免 iOS/Safari 无法定位或显示时长异常。
-  const actualRiffSize = blob.size - 8;
-  const actualDataSize = blob.size - 44;
-  if (view.getUint32(4, true) !== actualRiffSize || view.getUint32(40, true) !== actualDataSize) {
-    view.setUint32(4, actualRiffSize, true);
-    view.setUint32(40, actualDataSize, true);
-    return new Blob([bytes, blob.slice(44)], { type: 'audio/wav' });
+  const channels = view.getUint16(22, true);
+  const sampleRate = view.getUint32(24, true);
+  const bits = view.getUint16(34, true);
+  const blockAlign = channels * bits / 8;
+  if (!channels || !sampleRate || !bits || bits % 8 !== 0 || blob.size - 44 < blockAlign || (blob.size - 44) % blockAlign !== 0) {
+    throw new Error('语音片段不完整，请重试。');
   }
-  return blob.type === 'audio/wav' ? blob : new Blob([blob], { type: 'audio/wav' });
+  return { channels, sampleRate, bits, blockAlign };
+}
+
+function makeWavHeader({ channels, sampleRate, bits, blockAlign }, dataBytes) {
+  if (dataBytes > 0xFFFFFFFF - 36) throw new Error('语音文件过大，无法保存。');
+  const header = new Uint8Array(44);
+  const view = new DataView(header.buffer);
+  const tag = (offset, text) => { for (let i = 0; i < text.length; i++) header[offset + i] = text.charCodeAt(i); };
+  tag(0, 'RIFF');
+  view.setUint32(4, dataBytes + 36, true);
+  tag(8, 'WAVE');
+  tag(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, channels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * blockAlign, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bits, true);
+  tag(36, 'data');
+  view.setUint32(40, dataBytes, true);
+  return header;
+}
+
+function combineWavSegments(segments) {
+  if (!segments.length) throw new Error('没有收到有效的语音数据。');
+  const format = segments[0].meta;
+  const parts = [];
+  let dataBytes = 0;
+  // 句子切片来自独立 TTS 请求；中间垫 180ms 静音，让拼接处更自然。
+  const gap = new Uint8Array(Math.round(format.sampleRate * format.blockAlign * 0.18));
+  for (let i = 0; i < segments.length; i++) {
+    const { blob, meta } = segments[i];
+    if (meta.channels !== format.channels || meta.sampleRate !== format.sampleRate || meta.bits !== format.bits) {
+      throw new Error('语音片段格式不一致，请重试。');
+    }
+    const pcmBytes = blob.size - 44;
+    parts.push(blob.slice(44));
+    dataBytes += pcmBytes;
+    if (i < segments.length - 1 && gap.byteLength > 0) {
+      parts.push(gap);
+      dataBytes += gap.byteLength;
+    }
+  }
+  const header = makeWavHeader(format, dataBytes);
+  return new Blob([header, ...parts], { type: 'audio/wav' });
 }
 
 function loadLibrary() {
@@ -381,8 +423,17 @@ async function generateStory() {
     let audioError = null;
     let saved = false;
     try {
-      blob = await fetchSpeechAudio(deviceId, data.speech.token);
-      blob = await normalizeWavBlob(blob);
+      const segmentCount = Number.isInteger(data.speech.segments) && data.speech.segments > 0 ? data.speech.segments : 1;
+      const segments = [];
+      for (let i = 0; i < segmentCount; i++) {
+        if (String(currentStoryId) === String(storyId)) {
+          showAudioMessage(`正在合成语音…（${i + 1}/${segmentCount}）`);
+        }
+        const segmentBlob = await fetchSpeechAudio(deviceId, data.speech.token, i);
+        const meta = await inspectWavSegment(segmentBlob);
+        segments.push({ blob: segmentBlob, meta });
+      }
+      blob = combineWavSegments(segments);
     } catch (err) {
       audioError = err;
       blob = null;
