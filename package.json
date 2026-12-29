@@ -2,5 +2,8 @@
   "name": "kids-storyteller",
   "version": "1.0.0",
   "private": true,
-  "description": "儿童故事生成与朗读程序"
+  "description": "儿童故事生成与朗读程序",
+  "dependencies": {
+    "@edgeone/pages-blob": "^0.0.21"
+  }
 }
