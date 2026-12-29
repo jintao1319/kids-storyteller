@@ -271,7 +271,7 @@ async function fetchSpeechAudio(deviceIdForSpeech, token) {
   return blob.type ? blob : new Blob([blob], { type: 'audio/wav' });
 }
 
-async function validateWavBlob(blob) {
+async function normalizeWavBlob(blob) {
   if (!blob || blob.size < 44) throw new Error('语音文件为空或不完整。');
   const head = await blob.slice(0, 44).arrayBuffer();
   const bytes = new Uint8Array(head);
@@ -280,11 +280,20 @@ async function validateWavBlob(blob) {
   if (tag(0, 4) !== 'RIFF' || tag(8, 12) !== 'WAVE' || tag(12, 16) !== 'fmt ') {
     throw new Error('语音文件头异常，请重试。');
   }
-  const declared = view.getUint32(4, true) + 8;
-  if (declared > 44 && declared < 0xFFFFFFFF && declared > blob.size) {
-    throw new Error('语音文件不完整，请重试。');
+  if (view.getUint32(16, true) !== 16 || view.getUint16(20, true) !== 1 || tag(36, 40) !== 'data') {
+    throw new Error('语音文件格式不受支持，请重试。');
   }
-  return true;
+
+  // DeepSeek 边合成边返回，流式 WAV 的 RIFF/data 长度是占位值 0xFFFFFFFF。
+  // 下载完成后按真实长度修正这两处，避免 iOS/Safari 无法定位或显示时长异常。
+  const actualRiffSize = blob.size - 8;
+  const actualDataSize = blob.size - 44;
+  if (view.getUint32(4, true) !== actualRiffSize || view.getUint32(40, true) !== actualDataSize) {
+    view.setUint32(4, actualRiffSize, true);
+    view.setUint32(40, actualDataSize, true);
+    return new Blob([bytes, blob.slice(44)], { type: 'audio/wav' });
+  }
+  return blob.type === 'audio/wav' ? blob : new Blob([blob], { type: 'audio/wav' });
 }
 
 function loadLibrary() {
@@ -373,7 +382,7 @@ async function generateStory() {
     let saved = false;
     try {
       blob = await fetchSpeechAudio(deviceId, data.speech.token);
-      await validateWavBlob(blob);
+      blob = await normalizeWavBlob(blob);
     } catch (err) {
       audioError = err;
       blob = null;
